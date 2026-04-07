@@ -1,23 +1,24 @@
 export default {
-  async fetch(req, env, ctx) {
+  async fetch(req) {
+    const url = new URL(req.url);
+
     if (req.headers.get("Upgrade") !== "websocket") {
-      return new Response("WebSocket only", { status: 400 });
+      return new Response("WebSocket endpoint only", { status: 400 });
     }
 
-    const url = new URL(req.url);
     let target = url.searchParams.get("target");
 
     if (!target) {
-      return new Response("Missing ?target=wss://...", { status: 400 });
+      return new Response("Missing ?target=", { status: 400 });
     }
 
-    // Basic validation (only allow ws/wss)
-    if (!target.startsWith("wss://") && !target.startsWith("ws://")) {
-      return new Response("Invalid target protocol", { status: 400 });
+    // Normalize protocol
+    if (!target.startsWith("ws://") && !target.startsWith("wss://")) {
+      target = "wss://" + target;
     }
 
-    // Optional: force wss (recommended)
-    target = target.replace("ws://", "wss://");
+    // Optional subprotocol passthrough
+    const protocol = req.headers.get("Sec-WebSocket-Protocol");
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -26,49 +27,66 @@ export default {
     server.accept();
 
     let upstream;
+    let isOpen = false;
+    const queue = [];
+
     try {
-      upstream = new WebSocket(target);
-    } catch (e) {
-      server.close(1011, "Failed to connect upstream");
+      upstream = protocol
+        ? new WebSocket(target, protocol)
+        : new WebSocket(target);
+    } catch (err) {
+      server.close(1011, "Upstream init failed");
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    let upstreamOpen = false;
-
+    // ===== Upstream open =====
     upstream.addEventListener("open", () => {
-      upstreamOpen = true;
-    });
+      isOpen = true;
 
-    // client -> upstream
-    server.addEventListener("message", (event) => {
-      if (upstreamOpen) {
-        upstream.send(event.data);
+      // flush queued messages
+      while (queue.length) {
+        upstream.send(queue.shift());
       }
     });
 
-    // upstream -> client
+    // ===== Client -> Upstream =====
+    server.addEventListener("message", (event) => {
+      try {
+        if (isOpen) {
+          upstream.send(event.data);
+        } else {
+          queue.push(event.data);
+        }
+      } catch (e) {
+        server.close(1011, "Send failure");
+      }
+    });
+
+    // ===== Upstream -> Client =====
     upstream.addEventListener("message", (event) => {
       try {
         server.send(event.data);
       } catch {}
     });
 
-    // close handling
-    server.addEventListener("close", () => {
-      try { upstream.close(); } catch {}
-    });
+    // ===== Close handling =====
+    const closeAll = (code = 1000, reason = "") => {
+      try { server.close(code, reason); } catch {}
+      try { upstream.close(code, reason); } catch {}
+    };
 
-    upstream.addEventListener("close", () => {
-      try { server.close(); } catch {}
-    });
+    server.addEventListener("close", () => closeAll());
+    upstream.addEventListener("close", (e) => closeAll(e.code, e.reason));
 
+    // ===== Error handling =====
     upstream.addEventListener("error", () => {
-      try { server.close(1011, "Upstream error"); } catch {}
+      closeAll(1011, "Upstream error");
     });
 
+    // ===== Return WS upgrade =====
     return new Response(null, {
       status: 101,
-      webSocket: client,
+      webSocket: client
     });
-  },
+  }
 };
