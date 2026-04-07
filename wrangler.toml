@@ -1,0 +1,9 @@
+name = "ws-proxy"
+main = "worker.js"
+compatibility_date = "2026-04-07"
+
+# Required for WebSockets stability
+workers_dev = true
+
+# Optional but recommended
+compatibility_flags = ["web_socket"]
